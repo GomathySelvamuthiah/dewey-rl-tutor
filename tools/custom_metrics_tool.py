@@ -253,13 +253,13 @@ class LearningMetricsTool:
                 "Log at least 3 sessions for this student."
             )
 
-        # 2. Recent skill is trending downward — the agent is likely presenting
-        #    questions that are too hard, causing repeated failures
+        # 2. Recent skill is trending downward — the agent is over-challenging the student
         if recent_avg_gain < -0.01:
             return (
                 f"Student skill has declined over the last {min(sessions_completed, 3)} sessions "
                 f"(recent gain: {recent_avg_gain:+.4f}). "
-                "The agent is likely choosing questions above the Zone of Proximal Development. "
+                "The agent is over-challenging the student by selecting questions above "
+                "the Zone of Proximal Development. "
                 "Consider reducing epsilon decay speed or lowering the hard-question reward."
             )
 

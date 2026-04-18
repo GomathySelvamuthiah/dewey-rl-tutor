@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT))
 from environment.student_env import StudentEnv
 from agents.dqn_agent import DQNAgent
 from agents.ppo_agent import PPOAgent
+from agents.random_agent import RandomAgent
 from orchestrator.dewey_orchestrator import DeweyOrchestrator
 from tools.custom_metrics_tool import LearningMetricsTool
 
@@ -46,11 +47,13 @@ log.setLevel(logging.INFO)          # this script's own messages stay visible
 # ---------------------------------------------------------------------------
 # Hyperparameters
 # ---------------------------------------------------------------------------
-NUM_EPISODES   = 500
-DQN_STEPS      = 500    # env steps before handing off to PPO
-PRINT_EVERY    = 50     # progress-print interval in episodes
-ROLLING_WINDOW = 20     # rolling-average width for the learning curve plot
-STUDENT_ID     = "sim_student_01"
+NUM_EPISODES      = 500
+DQN_STEPS         = 5000   # env steps before handing off to PPO
+PRINT_EVERY       = 50     # progress-print interval in episodes
+ROLLING_WINDOW    = 20     # rolling-average width for the learning curve plot
+BASELINE_EPISODES = 100    # episodes used to estimate the random-agent baseline
+SEEDS             = [42, 123, 456]  # seeds for multi-seed training runs
+STUDENT_ID        = "sim_student_01"
 
 VIZ_DIR = ROOT / "visualizations"
 VIZ_DIR.mkdir(exist_ok=True)
@@ -60,21 +63,59 @@ ACTION_DIM = 4   # easy | medium | hard | switch_topic
 
 
 # ---------------------------------------------------------------------------
+# Random baseline
+# ---------------------------------------------------------------------------
+
+def run_baseline() -> float:
+    """
+    Run BASELINE_EPISODES episodes with a RandomAgent and return the avg reward.
+
+    Uses a separate environment instance with a fixed seed so the baseline
+    is reproducible and independent of the main training environment state.
+    The result is used as a horizontal reference line on the learning curve,
+    representing the floor a trained agent must comfortably exceed.
+
+    Returns:
+        avg_reward: Mean total reward across BASELINE_EPISODES episodes.
+    """
+    env   = StudentEnv(num_topics=5, max_steps=100, seed=0)
+    agent = RandomAgent(ACTION_DIM)
+    rewards: list[float] = []
+
+    for _ in range(BASELINE_EPISODES):
+        state, _ = env.reset()
+        done, total = False, 0.0
+        while not done:
+            action = agent.select_action(state)
+            state, reward, terminated, truncated, _ = env.step(action)
+            done  = terminated or truncated
+            total += reward
+        rewards.append(total)
+
+    avg = float(np.mean(rewards))
+    print(f"  Random baseline ({BASELINE_EPISODES} ep): avg reward = {avg:+.3f}")
+    return avg
+
+
+# ---------------------------------------------------------------------------
 # Component factory
 # ---------------------------------------------------------------------------
 
-def build_components():
+def build_components(seed: int = 42):
     """
     Instantiate and wire together all system components.
 
     Keeping construction in one place makes it easy to swap hyperparameters
     without hunting through the training loop.
 
+    Args:
+        seed: Random seed passed to StudentEnv for reproducible rollouts.
+
     Returns:
         orchestrator:  Configured DeweyOrchestrator ready to run episodes.
         metrics_tool:  LearningMetricsTool for post-episode reporting.
     """
-    env = StudentEnv(num_topics=5, max_steps=100, seed=42)
+    env = StudentEnv(num_topics=5, max_steps=100, seed=seed)
 
     dqn_agent = DQNAgent(
         state_dim        = STATE_DIM,
@@ -103,14 +144,18 @@ def build_components():
         update_epochs   = 3,
     )
 
-    orchestrator = DeweyOrchestrator(
-        env        = env,
-        dqn_agent  = dqn_agent,
-        ppo_agent  = ppo_agent,
-        dqn_steps  = DQN_STEPS,
-    )
-
+    # metrics_tool is created first so it can be passed to the orchestrator,
+    # enabling the feedback loop inside _maybe_adapt_agent().
     metrics_tool = LearningMetricsTool()
+
+    orchestrator = DeweyOrchestrator(
+        env          = env,
+        dqn_agent    = dqn_agent,
+        ppo_agent    = ppo_agent,
+        dqn_steps    = DQN_STEPS,
+        metrics_tool = metrics_tool,
+        student_id   = STUDENT_ID,
+    )
 
     return orchestrator, metrics_tool
 
@@ -119,10 +164,13 @@ def build_components():
 # Training loop
 # ---------------------------------------------------------------------------
 
-def train(orchestrator: DeweyOrchestrator, metrics_tool: LearningMetricsTool) -> list[dict]:
+def train(
+    orchestrator: DeweyOrchestrator,
+    metrics_tool: LearningMetricsTool,
+    verbose: bool = True,
+) -> list[dict]:
     """
-    Run NUM_EPISODES training episodes and print a progress summary every
-    PRINT_EVERY episodes.
+    Run NUM_EPISODES training episodes and optionally print progress.
 
     The orchestrator decides internally which agent is active; we just call
     run_episode() and collect the results.
@@ -130,6 +178,8 @@ def train(orchestrator: DeweyOrchestrator, metrics_tool: LearningMetricsTool) ->
     Args:
         orchestrator: Configured DeweyOrchestrator.
         metrics_tool: Tool to log per-episode session data.
+        verbose:      Print the header and per-50-episode progress lines.
+                      Set False for silent runs inside run_multiple_seeds().
 
     Returns:
         episode_log: The orchestrator's full episode log list (one dict per episode).
@@ -138,11 +188,12 @@ def train(orchestrator: DeweyOrchestrator, metrics_tool: LearningMetricsTool) ->
         "Starting training — %d episodes, DQN for first %d env steps, then PPO.",
         NUM_EPISODES, DQN_STEPS,
     )
-    print(f"\n{'='*65}")
-    print(f"  Dewey RL Tutor — Training ({NUM_EPISODES} episodes)")
-    print(f"  DQN phase: env steps 0–{DQN_STEPS-1}")
-    print(f"  PPO phase: env steps {DQN_STEPS}+")
-    print(f"{'='*65}\n")
+    if verbose:
+        print(f"\n{'='*65}")
+        print(f"  Dewey RL Tutor — Training ({NUM_EPISODES} episodes)")
+        print(f"  DQN phase: env steps 0–{DQN_STEPS-1}")
+        print(f"  PPO phase: env steps {DQN_STEPS}+")
+        print(f"{'='*65}\n")
 
     # Sliding window of rewards used only for the progress print
     window_rewards: list[float] = []
@@ -169,11 +220,8 @@ def train(orchestrator: DeweyOrchestrator, metrics_tool: LearningMetricsTool) ->
             final_skill = final_skill,
         )
 
-        # Progress print every PRINT_EVERY episodes
-        if ep % PRINT_EVERY == 0:
-            avg_reward   = sum(window_rewards) / len(window_rewards)
-            # After the episode the active agent may have just switched,
-            # so we report the agent that ran this specific episode
+        if verbose and ep % PRINT_EVERY == 0:
+            avg_reward = sum(window_rewards) / len(window_rewards)
             print(
                 f"  Episode {ep:>4}/{NUM_EPISODES}"
                 f"  |  agent={agent_before:<3}"
@@ -181,9 +229,66 @@ def train(orchestrator: DeweyOrchestrator, metrics_tool: LearningMetricsTool) ->
                 f"  |  total_steps = {orchestrator.total_steps:>6}"
             )
 
-    print()
+    if verbose:
+        print()
     log.info("Training complete — total env steps: %d", orchestrator.total_steps)
     return orchestrator.episode_log
+
+
+# ---------------------------------------------------------------------------
+# Multi-seed training
+# ---------------------------------------------------------------------------
+
+def run_multiple_seeds(seeds: list[int] = None) -> tuple[np.ndarray, list[dict]]:
+    """
+    Train independently with each seed and return the per-episode reward matrix.
+
+    Each seed produces a fully independent run — separate env, DQN replay buffer,
+    PPO rollout buffer, and network weights — so the variance across seeds reflects
+    genuine sensitivity to weight initialisation and environment stochasticity,
+    not just measurement noise.
+
+    The reward matrix is used to draw a mean ± std confidence band on the learning
+    curve, giving a more honest picture of training stability than any single run.
+
+    Args:
+        seeds: List of integer seeds. Defaults to SEEDS = [42, 123, 456].
+
+    Returns:
+        reward_matrix: np.ndarray of shape (n_seeds, NUM_EPISODES) — raw episode
+                       rewards for every seed, used to compute mean and std.
+        ref_log:       episode_log from the first seed (seed 42). Used by other
+                       plotting functions that need the DQN/PPO phase boundary.
+    """
+    if seeds is None:
+        seeds = SEEDS
+
+    print(f"\n{'='*65}")
+    print(f"  Multi-seed training  ({len(seeds)} seeds: {seeds})")
+    print(f"{'='*65}")
+
+    all_rewards: list[list[float]] = []
+    ref_log: list[dict] | None = None
+
+    for i, seed in enumerate(seeds):
+        print(f"\n  [Seed {seed}  ({i + 1}/{len(seeds)})]  training {NUM_EPISODES} episodes...",
+              flush=True)
+        orchestrator, metrics_tool = build_components(seed=seed)
+        episode_log = train(orchestrator, metrics_tool, verbose=False)
+        rewards = [e["total_reward"] for e in episode_log]
+        all_rewards.append(rewards)
+        print(f"    avg={np.mean(rewards):+.3f}  "
+              f"min={min(rewards):+.3f}  max={max(rewards):+.3f}")
+        if ref_log is None:
+            ref_log = episode_log   # keep seed 42's log for phase-boundary info
+
+    reward_matrix = np.array(all_rewards, dtype=np.float32)  # (n_seeds, NUM_EPISODES)
+    cross_seed_mean = reward_matrix.mean()
+    cross_seed_std  = reward_matrix.std(axis=0).mean()
+    print(f"\n  Cross-seed  mean={cross_seed_mean:+.3f}  "
+          f"avg-std-per-ep={cross_seed_std:.3f}\n")
+
+    return reward_matrix, ref_log
 
 
 # ---------------------------------------------------------------------------
@@ -219,42 +324,83 @@ def _phase_boundary(episode_log: list[dict]) -> int | None:
     return None
 
 
-def plot_learning_curve(episode_log: list[dict]) -> None:
+def plot_learning_curve(
+    episode_log: list[dict],
+    baseline_reward: float = None,
+    multi_seed_rewards: np.ndarray = None,
+) -> None:
     """
-    Plot 1 — raw episode rewards with a rolling average overlay.
+    Plot 1 — learning curve with optional multi-seed confidence band.
 
-    A vertical dashed line marks the DQN→PPO transition so it is easy to
-    see how reward behaviour changes when the agent switches.
+    When multi_seed_rewards is provided (shape: n_seeds × NUM_EPISODES):
+      - Each seed's rewards are smoothed individually with a rolling average.
+      - The mean of the smoothed curves is plotted as a bold line.
+      - A shaded band covers mean ± 1 std across seeds, visualising how
+        consistently the agent learns regardless of random initialisation.
+      - The single-seed (seed 42) raw trace is shown faintly for reference.
+    When multi_seed_rewards is None the plot falls back to a plain single-run
+    rolling average.
+
+    Args:
+        episode_log:        Per-episode summaries from the first seed's orchestrator.
+                            Used for the raw trace and DQN/PPO phase boundary.
+        baseline_reward:    RandomAgent avg reward — drawn as a horizontal dashed line.
+        multi_seed_rewards: np.ndarray of shape (n_seeds, NUM_EPISODES) from
+                            run_multiple_seeds(). If given, replaces the single-seed
+                            rolling average with a mean ± std band.
 
     Output: visualizations/learning_curve.png
     """
     rewards  = [e["total_reward"] for e in episode_log]
     episodes = list(range(1, len(rewards) + 1))
-    rolling  = _rolling_average(rewards, ROLLING_WINDOW)
     boundary = _phase_boundary(episode_log)
 
     fig, ax = plt.subplots(figsize=(13, 5))
 
-    ax.plot(
-        episodes, rewards,
-        alpha=0.25, color="steelblue", linewidth=0.9,
-        label="Episode reward",
-    )
-    ax.plot(
-        episodes, rolling,
-        color="steelblue", linewidth=2.2,
-        label=f"{ROLLING_WINDOW}-episode rolling average",
-    )
-
+    # --- Phase shading and boundary rule ---
     if boundary is not None:
-        ax.axvline(
-            x=boundary, color="crimson",
-            linestyle="--", linewidth=1.4,
-            label=f"DQN → PPO (episode {boundary})",
-        )
-        # Shade the two phases with very light backgrounds
         ax.axvspan(1, boundary - 0.5, alpha=0.04, color="darkorange", label="DQN phase")
         ax.axvspan(boundary - 0.5, len(rewards), alpha=0.04, color="seagreen", label="PPO phase")
+        ax.axvline(x=boundary, color="crimson", linestyle="--", linewidth=1.4,
+                   label=f"DQN → PPO (episode {boundary})")
+
+    # --- Raw single-seed trace (seed 42) — always shown faintly ---
+    ax.plot(episodes, rewards, alpha=0.15, color="steelblue", linewidth=0.8,
+            label="Episode reward (seed 42)")
+
+    # --- Smoothed curve: multi-seed band or single-seed rolling average ---
+    if multi_seed_rewards is not None:
+        n_seeds = multi_seed_rewards.shape[0]
+
+        # Smooth each seed independently, then summarise across seeds
+        smoothed = np.array([
+            _rolling_average(multi_seed_rewards[i].tolist(), ROLLING_WINDOW)
+            for i in range(n_seeds)
+        ])                                   # shape: (n_seeds, NUM_EPISODES)
+
+        ms_mean = smoothed.mean(axis=0)      # mean reward at each episode
+        ms_std  = smoothed.std(axis=0)       # std across seeds at each episode
+
+        # Shaded confidence band: mean ± 1 std
+        ax.fill_between(
+            episodes,
+            ms_mean - ms_std,
+            ms_mean + ms_std,
+            alpha=0.22, color="steelblue",
+            label=f"Mean ± 1 std ({n_seeds} seeds)",
+        )
+        # Bold mean line on top of the band
+        ax.plot(episodes, ms_mean, color="steelblue", linewidth=2.4,
+                label=f"Mean reward ({n_seeds} seeds, {ROLLING_WINDOW}-ep smooth)")
+    else:
+        rolling = _rolling_average(rewards, ROLLING_WINDOW)
+        ax.plot(episodes, rolling, color="steelblue", linewidth=2.2,
+                label=f"{ROLLING_WINDOW}-episode rolling average")
+
+    # --- Random baseline horizontal rule ---
+    if baseline_reward is not None:
+        ax.axhline(y=baseline_reward, color="#888888", linestyle="--", linewidth=1.4,
+                   label=f"Random baseline ({BASELINE_EPISODES}-ep avg: {baseline_reward:.1f})")
 
     ax.set_xlabel("Episode", fontsize=12)
     ax.set_ylabel("Total Reward", fontsize=12)
@@ -391,12 +537,22 @@ def print_summary(orchestrator: DeweyOrchestrator, metrics_tool: LearningMetrics
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    orchestrator, metrics_tool = build_components()
+    print("\nRunning random baseline...")
+    baseline_reward = run_baseline()
 
-    episode_log = train(orchestrator, metrics_tool)
+    # Multi-seed training — produces the confidence band data and ref log
+    reward_matrix, ref_log = run_multiple_seeds()
+
+    # Single verbose run with seed 42 for the full summary and agent-comparison plot
+    orchestrator, metrics_tool = build_components(seed=42)
+    episode_log = train(orchestrator, metrics_tool, verbose=True)
 
     print("\nSaving plots...")
-    plot_learning_curve(episode_log)
+    plot_learning_curve(
+        episode_log,
+        baseline_reward    = baseline_reward,
+        multi_seed_rewards = reward_matrix,
+    )
     plot_agent_comparison(episode_log)
 
     print_summary(orchestrator, metrics_tool)

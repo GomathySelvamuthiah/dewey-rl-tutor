@@ -70,22 +70,30 @@ class DeweyOrchestrator:
         env,
         dqn_agent: DQNAgent,
         ppo_agent: PPOAgent,
-        dqn_steps: int = 500,
+        dqn_steps:    int  = 5000,
+        metrics_tool        = None,
+        student_id:   str  = "sim_student_01",
     ) -> None:
         """
         Initialise the orchestrator.
 
         Args:
-            env:       A reset-able Gymnasium environment (e.g. StudentEnv).
-            dqn_agent: A fully configured DQNAgent instance.
-            ppo_agent: A fully configured PPOAgent instance.
-            dqn_steps: Number of total environment steps to spend under DQN
-                       before permanently handing control to PPO (default 500).
+            env:          A reset-able Gymnasium environment (e.g. StudentEnv).
+            dqn_agent:    A fully configured DQNAgent instance.
+            ppo_agent:    A fully configured PPOAgent instance.
+            dqn_steps:    Total environment steps to run under DQN before switching.
+            metrics_tool: Optional LearningMetricsTool. When provided, the
+                          orchestrator reads its reports every 50 episodes to
+                          adapt agent hyperparameters — closing the feedback loop
+                          between measured student outcomes and agent behaviour.
+            student_id:   Student ID passed to metrics_tool.get_report().
         """
-        self.env       = env
-        self.dqn_agent = dqn_agent
-        self.ppo_agent = ppo_agent
-        self.dqn_steps = dqn_steps
+        self.env          = env
+        self.dqn_agent    = dqn_agent
+        self.ppo_agent    = ppo_agent
+        self.dqn_steps    = dqn_steps
+        self.metrics_tool = metrics_tool
+        self.student_id   = student_id
 
         self.total_steps:   int  = 0
         self.episode_count: int  = 0
@@ -162,6 +170,11 @@ class DeweyOrchestrator:
         self.episode_count += 1
         self._log_episode(agent_name, episode_steps, total_reward, dqn_losses, ppo_metrics,
                           episode_actions, episode_rewards)
+
+        # ----------------------------------------------------------------
+        # Metrics-driven adaptation — every 50 episodes
+        # ----------------------------------------------------------------
+        self._maybe_adapt_agent()
 
         return total_reward
 
@@ -308,6 +321,48 @@ class DeweyOrchestrator:
                 summary.get("policy_loss", 0.0),
                 summary.get("value_loss",  0.0),
                 summary.get("entropy",     0.0),
+            )
+
+    # ------------------------------------------------------------------
+    # Metrics-driven adaptation
+    # ------------------------------------------------------------------
+
+    def _maybe_adapt_agent(self) -> None:
+        """
+        Read the metrics report every 50 episodes and adjust PPO's entropy
+        coefficient if the student is being over-challenged.
+
+        FEEDBACK LOOP — why this matters:
+          Normally the RL agent and the metrics tool operate independently:
+          the agent collects rewards, the tool tracks skill gain.  This method
+          closes the loop: measured student outcomes feed back into the agent's
+          exploration behaviour, making the system self-correcting.
+
+          Concretely: when recent skill gain is negative the metrics tool flags
+          "over-challenging".  Reducing entropy_coef tightens the PPO policy
+          distribution, making it less likely to speculatively pick hard actions
+          and steering it back toward difficulty levels it knows succeed.
+          The reduction is one-way and floored at 0.005 so the policy never
+          becomes fully deterministic.
+        """
+        # Only act at 50-episode boundaries and when a metrics tool is wired in
+        if self.metrics_tool is None or self.episode_count % 50 != 0:
+            return
+
+        try:
+            report = self.metrics_tool.get_report(self.student_id)
+        except KeyError:
+            return  # fewer than 3 sessions logged — not enough data yet
+
+        recommendation = report["recommendation"]
+
+        if "over-challenging" in recommendation and self.ppo_agent.entropy_coef > 0.005:
+            old_coef = self.ppo_agent.entropy_coef
+            self.ppo_agent.entropy_coef = 0.005
+            logger.info(
+                "[Ep %d] Metrics feedback: over-challenging detected. "
+                "PPO entropy_coef %.4f → %.4f.",
+                self.episode_count, old_coef, self.ppo_agent.entropy_coef,
             )
 
     # ------------------------------------------------------------------
