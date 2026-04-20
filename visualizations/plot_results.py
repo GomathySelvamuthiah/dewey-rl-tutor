@@ -88,6 +88,9 @@ def phase_boundary(episode_log: list[dict]) -> int | None:
 
 
 def savefig(fig: plt.Figure, name: str) -> None:
+    # tight_layout() is called here so every figure is guaranteed compact
+    # margins regardless of whether the calling function remembered to do it.
+    fig.tight_layout()
     path = VIZ_DIR / name
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
