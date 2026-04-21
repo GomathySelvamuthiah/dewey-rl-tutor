@@ -2,6 +2,10 @@
 
 An adaptive AI tutoring system built with reinforcement learning. The agent learns to select questions of appropriate difficulty for a simulated student, maximising learning by keeping the student in their **Zone of Proximal Development (ZPD)** — challenged but not overwhelmed.
 
+## Demo Video
+
+[Dewey RL Tutor](https://youtu.be/VcHORKFbVdY)
+
 Two RL algorithms are trained in sequence via a coordinator:
 - **DQN** (Deep Q-Network) warms up exploration during the first 500 environment steps
 - **PPO** (Proximal Policy Optimisation) takes over for the remaining training, converging to a stable tutoring policy
